@@ -1425,6 +1425,7 @@ async function searchGooglePlaces(query, location, radiusKm, maxResults, minRati
 }
 
 // ── OpenStreetMap Overpass API: Search nearby businesses ──
+const osmCache = new Map();
 async function searchOverpassPlaces(query, location, radiusKm, maxResults) {
   const results = [];
   const { lat, lng } = await geocodeLocation(location);
@@ -1463,28 +1464,54 @@ async function searchOverpassPlaces(query, location, radiusKm, maxResults) {
   const osmTag = Object.hasOwn(tagMap, queryLower) ? tagMap[queryLower] : 'amenity=' + queryLower;
   const [tagKey, tagValue] = osmTag.split('=');
 
-  const overpassQuery = `[out:json][timeout:20];
-    nwr["${tagKey}"=${JSON.stringify(tagValue)}]["name"](around:${radiusMeters},${lat},${lng});
-    out body center ${maxResults};`;
+  const cacheKey = JSON.stringify([query, location, radiusKm, maxResults]);
+  const cached = osmCache.get(cacheKey);
+  if (cached && cached.expires > Date.now()) return cached.rows.map(row => ({...row}));
+  const rad = Math.PI / 180;
+  const dy = radiusKm / 111.19;
+  const dx = dy / Math.max(0.001, Math.cos(lat * rad));
+  const box = [Math.max(-90,lat-dy), Math.max(-180,lng-dx), Math.min(90,lat+dy), Math.min(180,lng+dx)].join(',');
+  const overpassQuery = `[out:json][timeout:12];
+    nwr["${tagKey}"=${JSON.stringify(tagValue)}]["name"](${box});
+    out center ${maxResults*3};`;
   let data;
   for (const host of ['overpass-api.de', 'overpass.private.coffee']) {
     try {
-      const response = await axios.post('https://' + host + '/api/interpreter',
-        new URLSearchParams({ data: overpassQuery }).toString(),
-        { family: 4, timeout: 24500, headers: { ...osmHeaders, 'Content-Type': 'application/x-www-form-urlencoded' } });
+      const response = await axios.get('https://' + host + '/api/interpreter',
+        { params: { data: overpassQuery }, family: 4, timeout: 15500, headers: osmHeaders });
       if (!Array.isArray(response.data?.elements) || response.data.remark) throw new Error();
       data = response.data;
       break;
     } catch (error) {
       const failure = lookupError('Business lookup on ' + host, error);
-      if (host === 'overpass.private.coffee') throw failure;
+      if (host === 'overpass.private.coffee') {
+        try {
+          const response = await axios.get('https://photon.komoot.io/reverse', {
+            family: 4, timeout: 10000, headers: osmHeaders,
+            params: { lat, lon: lng, radius: radiusKm, limit: Math.min(50, maxResults), osm_tag: tagKey + ':' + tagValue }
+          });
+          const elements = response.data.features.filter(({properties: p}) =>
+            p.osm_key === tagKey && p.osm_value === tagValue && p.name
+          ).map(({properties: p, geometry}) => ({
+            type: ({N:'node',W:'way',R:'relation'})[p.osm_type] || 'node', id: p.osm_id,
+            lat: geometry.coordinates[1], lon: geometry.coordinates[0],
+            tags: { name:p.name, 'addr:city':p.city, 'addr:street':p.street, 'addr:postcode':p.postcode, 'addr:country':p.country }
+          }));
+          if (!elements.length) throw failure;
+          data = { elements };
+        } catch { throw failure; }
+      }
     }
   }
 
   for (const el of (data.elements || [])) {
     const tags = el.tags || {};
-    const elLat = el.lat || el.center?.lat;
-    const elLng = el.lon || el.center?.lon;
+    const elLat = el.lat ?? el.center?.lat;
+    const elLng = el.lon ?? el.center?.lon;
+    if (!Number.isFinite(elLat) || !Number.isFinite(elLng)) continue;
+    const a = Math.sin((elLat-lat)*rad/2)**2 + Math.cos(lat*rad)*Math.cos(elLat*rad)*Math.sin((elLng-lng)*rad/2)**2;
+    if (12742000 * Math.asin(Math.sqrt(a)) > radiusMeters) continue;
+    if (results.length >= maxResults) break;
     const name = tags.name || tags['name:en'];
     if (!name) continue;
 
@@ -1521,6 +1548,8 @@ async function searchOverpassPlaces(query, location, radiusKm, maxResults) {
     });
   }
 
+  if (osmCache.size >= 40) osmCache.delete(osmCache.keys().next().value);
+  if (results.length) osmCache.set(cacheKey, { expires: Date.now()+300000, rows: results.map(row => ({...row})) });
   return results;
 }
 
