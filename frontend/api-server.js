@@ -1111,6 +1111,7 @@ async function buildExcelWorkbook(rows) {
     return {
       websiteUrl: row.websiteUrl || '',
       businessName: row.businessName || '',
+      rating: row.rating ?? '', reviewsCount: row.reviewsCount ?? '', ratingSource: row.ratingSource || '',
       category: row.category || '',
       phone: row.phone || '',
       phoneDetails: row.phoneDetails || row.phone || '',
@@ -1185,6 +1186,9 @@ async function buildExcelWorkbook(rows) {
   });
 
   historySheet.columns = [
+    { header: 'Rating', key: 'rating', width: 12 },
+    { header: 'Reviews', key: 'reviewsCount', width: 12 },
+    { header: 'Rating source', key: 'ratingSource', width: 30 },
     { header: 'Website URL', key: 'websiteUrl', width: 36 },
     { header: 'Business Name', key: 'businessName', width: 28 },
     { header: 'Category', key: 'category', width: 20 },
@@ -1217,7 +1221,7 @@ async function buildExcelWorkbook(rows) {
   historySheet.getRow(1).alignment = { vertical: 'middle', horizontal: 'center' };
   historySheet.autoFilter = {
     from: 'A1',
-    to: 'T1',
+    to: 'W1',
   };
 
   historySheet.eachRow((row, rowNumber) => {
@@ -1385,7 +1389,7 @@ async function searchGooglePlaces(query, location, radiusKm, maxResults, minRati
   const { lat, lng } = await geocodeLocation(location);
   const results = [];
   const seen = new Set();
-  const fields = 'nextPageToken,places.id,places.displayName,places.location,places.formattedAddress,places.rating,places.userRatingCount,places.websiteUri,places.internationalPhoneNumber,places.googleMapsUri,places.businessStatus,places.types,places.regularOpeningHours,places.priceLevel';
+  const fields = 'nextPageToken,places.id,places.addressComponents,places.displayName,places.location,places.formattedAddress,places.rating,places.userRatingCount,places.websiteUri,places.internationalPhoneNumber,places.googleMapsUri,places.businessStatus,places.types,places.regularOpeningHours,places.priceLevel';
   const body = {
     textQuery: query + ' in ' + location,
     pageSize: Math.min(20, maxResults),
@@ -1409,8 +1413,11 @@ async function searchGooglePlaces(query, location, radiusKm, maxResults, minRati
       seen.add(p.id);
       results.push({
         placeId: p.id, name: p.displayName.text, category: query, subcategory: p.types?.join(', '),
-        rating: p.rating ?? null, reviewsCount: p.userRatingCount || 0, phone: p.internationalPhoneNumber || null,
-        websiteUrl: p.websiteUri || null, address: p.formattedAddress, city: location, latitude, longitude,
+        rating: p.rating ?? null, reviewsCount: p.userRatingCount ?? null, ratingSource: p.rating ? "Google Places" : null, phone: p.internationalPhoneNumber || null,
+        websiteUrl: p.websiteUri || null, address: p.formattedAddress, latitude, longitude,
+        city: p.addressComponents?.find(c=>c.types?.includes('locality'))?.longText || location,
+        cityVerified: !!p.addressComponents?.some(c=>c.types?.includes('locality')),
+        postalCode: p.addressComponents?.find(c=>c.types?.includes('postal_code'))?.longText,
         mapsUrl: p.googleMapsUri, businessStatus: p.businessStatus, priceLevel: p.priceLevel,
         openingHours: p.regularOpeningHours?.weekdayDescriptions?.join(' | '), openNow: p.regularOpeningHours?.openNow,
         permanentlyClosed: p.businessStatus === 'CLOSED_PERMANENTLY',
@@ -1473,7 +1480,7 @@ async function searchOverpassPlaces(query, location, radiusKm, maxResults) {
   const box = [Math.max(-90,lat-dy), Math.max(-180,lng-dx), Math.min(90,lat+dy), Math.min(180,lng+dx)].join(',');
   const overpassQuery = `[out:json][timeout:12];
     nwr["${tagKey}"=${JSON.stringify(tagValue)}]["name"](${box});
-    out center ${maxResults*3};`;
+    out center ${Math.max(150,maxResults*3)};`;
   let data;
   for (const host of ['overpass-api.de', 'overpass.private.coffee']) {
     try {
@@ -1488,14 +1495,14 @@ async function searchOverpassPlaces(query, location, radiusKm, maxResults) {
         try {
           const response = await axios.get('https://photon.komoot.io/reverse', {
             family: 4, timeout: 10000, headers: osmHeaders,
-            params: { lat, lon: lng, radius: radiusKm, limit: Math.min(50, maxResults), osm_tag: tagKey + ':' + tagValue }
+            params: { lat, lon: lng, radius: radiusKm, limit: 50, osm_tag: tagKey + ':' + tagValue }
           });
           const elements = response.data.features.filter(({properties: p}) =>
             p.osm_key === tagKey && p.osm_value === tagValue && p.name
           ).map(({properties: p, geometry}) => ({
             type: ({N:'node',W:'way',R:'relation'})[p.osm_type] || 'node', id: p.osm_id,
             lat: geometry.coordinates[1], lon: geometry.coordinates[0],
-            tags: { name:p.name, 'addr:city':p.city, 'addr:street':p.street, 'addr:postcode':p.postcode, 'addr:country':p.country }
+            tags: { ...p.extra, name:p.name, 'addr:city':p.city, 'addr:street':p.street, 'addr:postcode':p.postcode, 'addr:country':p.country }
           }));
           if (!elements.length) throw failure;
           data = { elements };
@@ -1504,7 +1511,10 @@ async function searchOverpassPlaces(query, location, radiusKm, maxResults) {
     }
   }
 
-  for (const el of (data.elements || [])) {
+  const completeness = el => Object.keys(el.tags || {}).reduce((sum,k) =>
+    sum + (/website|^url$/.test(k) ? 5 : /phone|mobile|email|facebook|instagram|linkedin|twitter/.test(k) ? 2 : 0),0);
+  data.elements.sort((a,b)=>completeness(b)-completeness(a));
+  for (const el of data.elements) {
     const tags = el.tags || {};
     const elLat = el.lat ?? el.center?.lat;
     const elLng = el.lon ?? el.center?.lon;
@@ -1522,16 +1532,16 @@ async function searchOverpassPlaces(query, location, radiusKm, maxResults) {
       subcategory: tags.cuisine || tags.shop || tags[tagKey] || tagValue,
       description: tags.description || null,
       rating: null,
-      reviewsCount: 0,
-      phone: tags.phone || tags['contact:phone'] || null,
+      reviewsCount: null,
+      phone: tags.phone || tags['contact:phone'] || tags.mobile || tags['contact:mobile'] || null,
       secondaryPhone: tags['phone:mobile'] || tags['contact:mobile'] || null,
       email: tags.email || tags['contact:email'] || null,
       websiteUrl: tags.website || tags['contact:website'] || tags.url || null,
       address: [tags['addr:housenumber'], tags['addr:street'], tags['addr:city'], tags['addr:postcode']].filter(Boolean).join(', ') || null,
-      city: tags['addr:city'] || location,
+      city: tags['addr:city'] || tags['addr:town'] || location, cityVerified: !!tags['addr:city'],
       state: tags['addr:state'] || null,
       country: tags['addr:country'] || null,
-      postalCode: tags['addr:postcode'] || null,
+      postalCode: tags['addr:postcode'] || tags.postal_code || null,
       latitude: elLat,
       longitude: elLng,
       mapsUrl: `https://www.openstreetmap.org/${el.type}/${el.id}`,
@@ -1542,7 +1552,11 @@ async function searchOverpassPlaces(query, location, radiusKm, maxResults) {
       permanentlyClosed: false,
       logoUrl: null,
       photos: [],
-      socialLinks: [tags['contact:facebook'], tags['contact:instagram'], tags['contact:twitter']].filter(Boolean),
+      socialLinks: ['facebook','instagram','twitter','linkedin','youtube'].map(site=>{
+        const val = tags['contact:'+site] || tags[site];
+        if (!val) return null;
+        return val.includes('.') && val.includes('/') ? val : 'https://'+site+'.com/'+val.replace(/^@/,'');
+      }).filter(Boolean),
       scrapedEmails: [],
       scrapedPhones: [],
     });
@@ -1554,6 +1568,91 @@ async function searchOverpassPlaces(query, location, radiusKm, maxResults) {
 }
 
 // ── Run extraction job asynchronously ──
+// Only visit public HTTP(S) addresses. Pin DNS for each hop, including redirects.
+function businessUrl(raw) {
+  if (!raw || typeof raw !== 'string' || /^(?!https?:)[a-z]+:/i.test(raw)) return null;
+  try {
+    const u = new URL(/^https?:\/\//i.test(raw) ? raw : 'https://' + raw);
+    if (!/^https?:$/.test(u.protocol) || u.username || u.password || u.port ||
+        !u.hostname.includes('.') || require('node:net').isIP(u.hostname)) return null;
+    return u.href;
+  } catch { return null; }
+}
+
+async function businessPage(raw, hops = 2) {
+  const url = businessUrl(raw);
+  if (!url) throw Error('Invalid website');
+  const host = new URL(url).hostname;
+  const { address } = await require('node:dns').promises.lookup(host, { family: 4 });
+  const [a,b] = address.split('.').map(Number);
+  if ([0,10,127].includes(a) || a >= 224 || (a===169 && b===254) ||
+      (a===172 && b>=16 && b<=31) || (a===192 && [0,168].includes(b)) ||
+      (a===100 && b>=64 && b<=127) || (a===198 && [18,19].includes(b))) throw Error('Non-public address');
+  const {data,headers,status} = await axios.get(url, {
+    lookup: (_host,opts,done) => opts.all ? done(null,[{address,family:4}]) : done(null,address,4),
+    family:4, proxy:false, maxRedirects:0, maxContentLength:1500000, timeout:4500,
+    signal: AbortSignal.timeout(6000), responseType:'text', headers:osmHeaders,
+    validateStatus: code => code>=200 && code<400
+  });
+  if (status>=300 && headers.location && hops) return businessPage(new URL(headers.location,url).href,hops-1);
+  if (status!==200 || !/html/i.test(headers['content-type'] || '')) throw Error('No HTML');
+  return {url,html:data};
+}
+
+async function enrichListing(row) {
+  row.websiteUrl = businessUrl(row.websiteUrl);
+  row.socialLinks = (row.socialLinks || []).map(businessUrl).filter(Boolean);
+  if (!row.websiteUrl) return;
+  let next = row.websiteUrl;
+  for (let i=0; i<2 && next; i++) {
+    const {url,html} = await businessPage(next);
+    const contacts = extractContactChannels(html,url);
+    const records = extractJsonLdObjects(html);
+    const business = records.find(o => /Business|Restaurant|Cafe|Store|Organization|Clinic|Hotel|Service|Dentist|School/i.test(String(o['@type'])));
+    const addr = business?.address;
+    if (typeof addr?.postalCode === 'string' || typeof addr?.postalCode === 'number') row.postalCode ||= String(addr.postalCode);
+    if (typeof addr?.addressLocality === 'string' && !row.cityVerified) row.city = addr.addressLocality;
+    const social = [].concat(business?.sameAs || []).filter(u=>typeof u==='string' && isSocialProfileUrl(u));
+    row.socialLinks = [...new Set([...row.socialLinks,...contacts.socialProfiles,...social].map(businessUrl).filter(Boolean))].slice(0,12);
+    row.scrapedEmails = [...new Set([...row.scrapedEmails,...contacts.emails])].slice(0,8);
+    row.scrapedPhones = [...new Set([...row.scrapedPhones,...contacts.phones])].slice(0,8);
+    row.email ||= row.scrapedEmails[0] || (typeof business?.email==='string' && business.email.includes('@') ? business.email.replace(/^mailto:/i,'') : null);
+    row.phone ||= (typeof business?.telephone==='string' && business.telephone) || row.scrapedPhones[0] || null;
+    const agg = business?.aggregateRating;
+    const score = Number(agg?.ratingValue);
+    const count = Number(agg?.reviewCount ?? agg?.ratingCount);
+    if (!row.rating && score>0 && score<=5 && Number(agg.bestRating ?? 5)===5) {
+      row.rating = score;
+      row.ratingSource = url;
+      row.reviewsCount = Number.isInteger(count) && count>=0 ? count : null;
+    }
+    next = !row.email || !row.phone ? contacts.contactForms.find(link=>{
+      try { return new URL(link).origin===new URL(url).origin && /contact|reach-us/i.test(new URL(link).pathname) && link!==url; }
+      catch { return false; }
+    }) : null;
+  }
+}
+
+async function enrichBatch(rows,job) {
+  let cursor=0;
+  job.totalFound=rows.length;
+  job.processedCount=0;
+  const deadline=Date.now()+45000;
+  async function worker() {
+    while(cursor<rows.length && job.status!=='STOPPED') {
+      if (job.status==='PAUSED') { await new Promise(r=>setTimeout(r,500)); continue; }
+      const row=rows[cursor++];
+      row.websiteUrl=businessUrl(row.websiteUrl);
+      row.socialLinks=(row.socialLinks || []).map(businessUrl).filter(Boolean);
+      if (row.websiteUrl && Date.now()<deadline) {
+        try { await enrichListing(row); } catch { /* Retain independently sourced map fields. */ }
+      }
+      job.processedCount++;
+    }
+  }
+  await Promise.all(Array.from({length:4},worker));
+}
+
 async function runMassExtractJob(jobId) {
   const job = massExtractJobs.get(jobId);
   if (!job) return;
@@ -1578,14 +1677,16 @@ async function runMassExtractJob(jobId) {
     }
     if (!results) {
       results = await searchOverpassPlaces(job.query, job.location, job.radiusKm, job.maxResults);
-      if (job.minRating > 0) {
-        job.unratedCount = results.length;
-        job.notice = (job.notice || '') + 'OpenStreetMap found ' + results.length +
-          ' businesses without star ratings. No ratings can be verified. Use Google Places for rated results.';
-        results = [];
-      }
     }
+    await enrichBatch(results,job);
     if (job.status === 'STOPPED') return;
+    if (job.minRating > 0) {
+      job.unratedCount = results.filter(r=>r.rating==null).length;
+      results = results.filter(r=>r.rating >= job.minRating);
+      if (job.unratedCount) job.notice = (job.notice || '') + job.unratedCount + ' listings had no published rating and were excluded.';
+    }
+    job.emailCount = results.filter(r=>r.email).length;
+    job.websiteCount = results.filter(r=>r.websiteUrl).length;
     // Assign IDs and jobId to results
     results.forEach((r, i) => { r.id = i + 1; r.jobId = jobId; });
 
@@ -1737,18 +1838,28 @@ app.get('/api/mass-extract/:id/analytics', (req, res) => {
   });
 });
 
-app.get('/api/mass-extract/:id/export', (req, res) => {
+app.get('/api/mass-extract/:id/export', async (req, res) => {
   const job = massExtractJobs.get(Number(req.params.id));
   if (!job) return res.status(404).json({ error: 'Job not found' });
 
   const format = req.query.format || 'csv';
   const results = job.results || [];
 
+  if (format === 'excel' || format === 'xlsx') {
+    try {
+      const buffer = await buildExcelWorkbook(results.map(r=>({...r, businessName:r.name,
+        addressCity:r.city, addressPostalCode:r.postalCode, addressRegion:r.state, addressCountry:r.country,
+        socialProfiles:r.socialLinks.join('\n'), socialLinks:r.socialLinks.join('\n'),
+        websiteAvailable:r.websiteUrl?'Yes':'Unknown', dateAdded:job.createdAt, status:'New'})));
+      res.attachment('mass-extract-'+job.id+'.xlsx');
+      return res.send(Buffer.from(buffer));
+    } catch { return res.status(500).json({error:'Excel generation failed'}); }
+  }
   if (format === 'csv') {
-    const headers = ['Name', 'Category', 'Rating', 'Reviews', 'Phone', 'Email', 'Website', 'Address', 'City', 'Latitude', 'Longitude', 'Maps URL', 'Business Status', 'Opening Hours'];
+    const headers = ['Name', 'Category', 'Rating', 'Reviews', 'Phone', 'Email', 'Website', 'Address', 'City', 'Postal Code', 'Social Profiles', 'Rating source', 'Latitude', 'Longitude', 'Maps URL', 'Business Status', 'Opening Hours'];
     const rows = results.map(r => [
-      r.name, r.category, r.rating || '', r.reviewsCount, r.phone || '', r.email || '', r.websiteUrl || '',
-      r.address || '', r.city || '', r.latitude, r.longitude, r.mapsUrl || '', r.businessStatus || '', r.openingHours || ''
+      r.name, r.category, r.rating || '', r.reviewsCount ?? '', r.phone || '', r.email || '', r.websiteUrl || '',
+      r.address || '', r.city || '', r.postalCode || '', r.socialLinks.join(' | '), r.ratingSource || '', r.latitude, r.longitude, r.mapsUrl || '', r.businessStatus || '', r.openingHours || ''
     ].map(v => `"${String(v).replace(/"/g, '""')}"`).join(','));
 
     const csv = [headers.join(','), ...rows].join('\n');
