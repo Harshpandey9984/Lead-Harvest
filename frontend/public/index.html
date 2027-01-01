@@ -1270,7 +1270,7 @@
             <div class="section-header">
               <div>
                 <h3>1. Search Configuration</h3>
-                <p>Search by category and city. Star ratings require Google Places.</p>
+                <p>Search by category and city. Ratings come from Google Places or published business website data. Missing details are shown as dashes.</p>
               </div>
             </div>
             <div class="inline-edit">
@@ -1392,6 +1392,8 @@
               <p>Filter, search, and download your captured enterprise-grade business leads.</p>
             </div>
             <div class="action-row">
+              <span id="historySaveStatus" role="status"></span>
+              <button class="btn secondary" id="saveMassHistory">Save to History</button>
               <button class="btn secondary" id="massExportExcel">Export Excel</button>
               <button class="btn secondary" id="massExportCsv">Export CSV</button>
               <button class="btn secondary" id="massExportJson">Export JSON</button>
@@ -1489,7 +1491,7 @@
         <div class="section-header">
           <div>
             <h2>History Excel Database</h2>
-            <p>Every saved analysis becomes a new row. Search, sort, filter, paginate, bulk select, bulk delete, and export the spreadsheet-style history store.</p>
+            <p>Mass Extract saves leads automatically in this browser. Repeat searches update matching businesses. Search, sort, filter, paginate, bulk select, bulk delete, and export the spreadsheet-style history store.</p>
           </div>
           <div class="history-actions">
             <button class="btn secondary" id="exportJsonButton">Export Excel</button>
@@ -2563,6 +2565,7 @@
                 <th>Website URL</th>
                 <th>Business Name</th>
                 <th>Category</th>
+                <th>Rating</th><th>Reviews</th><th>City</th><th>Postal Code</th>
                 <th>Phone</th>
                 <th>Email</th>
                 <th>Address</th>
@@ -2581,6 +2584,10 @@
                   <td class="single-line">${escapeHtml(row.websiteUrl)}</td>
                   <td>${escapeHtml(row.businessName)}</td>
                   <td>${escapeHtml(row.category)}</td>
+                  <td title="${escapeHtml(row.ratingSource)}">${escapeHtml(row.rating ?? '—')}</td>
+                  <td>${escapeHtml(row.reviewsCount ?? '—')}</td>
+                  <td>${escapeHtml(row.addressCity)}</td>
+                  <td>${escapeHtml(row.addressPostalCode)}</td>
                   <td class="single-line">${escapeHtml(row.phone || '')}</td>
                   <td class="single-line">${escapeHtml(row.email || '')}</td>
                   <td>${escapeHtml(row.address || '')}</td>
@@ -2836,6 +2843,67 @@
     // MASS EXTRACT SYSTEM LOGIC
     // ==========================================
 
+    const pendingMassKey = 'lead-harvest-pending-mass';
+    const savingMass = new Set();
+    function rememberMass(job) {
+      try { localStorage.setItem(pendingMassKey, JSON.stringify({id:job.id, createdAt:job.createdAt})); } catch {}
+    }
+    async function saveMassHistory(job) {
+      const note = document.getElementById('historySaveStatus');
+      if (job.status !== 'COMPLETED' || !job.totalFound) return;
+      const key = job.id + ':' + job.updatedAt;
+      if (savingMass.has(key)) return;
+      savingMass.add(key);
+      note.textContent = 'Saving all results…';
+      try {
+        const response = await fetch(JAVA_BACKEND_ORIGIN+'/api/mass-extract/'+job.id+'/results?page=0&size=200');
+        if (!response.ok) throw Error();
+        const {content} = await response.json();
+        if (content.length!==job.totalFound) throw Error();
+        const existing = new Map((await dbAll()).map(row=>[row.id,row]));
+        const rows = content.map(r=>{
+          const id='mass:'+encodeURIComponent(r.placeId || [r.name,r.city,r.address].join('|'));
+          const old=existing.get(id) || {};
+          const websiteUrl=r.websiteUrl || old.websiteUrl || '';
+          const socialProfiles=[...new Set([...(old.socialProfiles || '').split('\n'),...(r.socialLinks || [])].filter(Boolean))].join('\n');
+          return {...old,id,websiteUrl,businessName:r.name,category:r.category,
+            rating:r.rating ?? old.rating ?? null, reviewsCount:r.rating!=null ? r.reviewsCount : old.reviewsCount ?? null,
+            ratingSource:r.ratingSource || old.ratingSource || '',
+            phone:r.phone || r.secondaryPhone || old.phone || '',email:r.email || old.email || '',
+            address:r.address || old.address || '',addressCity:r.city || old.addressCity || '',
+            addressPostalCode:r.postalCode || old.addressPostalCode || '',addressRegion:r.state || old.addressRegion || '',
+            addressCountry:r.country || old.addressCountry || '',websiteAvailable:websiteUrl?'Yes':'Unknown',
+            socialProfiles,socialLinks:socialProfiles,services:old.services || '',leadScore:old.leadScore || 0,
+            dateAdded:old.dateAdded || job.createdAt,status:old.status || 'New',stage:old.stage || 'New',
+            source:job.dataSource,mapsUrl:r.mapsUrl};
+        });
+        await dbPutMany(rows);
+        state.filters.page=1;
+        await loadHistory();
+        note.textContent = rows.length+' leads saved or updated in History Grid on this browser.';
+        const pending=JSON.parse(localStorage.getItem(pendingMassKey)||'null');
+        if (pending?.createdAt===job.createdAt) localStorage.removeItem(pendingMassKey);
+      } catch {
+        note.textContent='Could not save. Check browser storage and click Save to History again.';
+      } finally { savingMass.delete(key); }
+    }
+
+    async function resumeMassSave() {
+      try {
+        const pending=JSON.parse(localStorage.getItem(pendingMassKey)||'null');
+        if (!pending) return;
+        const response=await fetch(JAVA_BACKEND_ORIGIN+'/api/mass-extract/'+pending.id+'/progress');
+        if(!response.ok) return;
+        const job=await response.json();
+        if(job.createdAt!==pending.createdAt) return;
+        if(job.status==='COMPLETED') await saveMassHistory(job);
+        else if(['PENDING','RUNNING','PAUSED'].includes(job.status)) {
+          state.massExtract.activeJobId=job.id;
+          startMassExtractPolling(job.id);
+        }
+      } catch { /* Saved rows remain available offline. */ }
+    }
+
     function showDiscoveryStatus(job) {
       const notice = document.getElementById('discoveryNotice');
       const retry = document.getElementById('searchUnrated');
@@ -2851,6 +2919,7 @@
 
     async function startMassExtract() {
       showDiscoveryStatus({});
+      document.getElementById('historySaveStatus').textContent='';
       state.massExtract.page = 0;
       const query = elements.massQuery.value.trim();
       const location = elements.massLocation.value.trim();
@@ -2905,6 +2974,7 @@
         state.massExtract.activeJobId = job.id;
         showToast('Mass Extraction Job started successfully!');
         
+        rememberMass(job);
         startMassExtractPolling(job.id);
         fetchMassExtractHistory();
 
@@ -2946,7 +3016,7 @@
         // Update chips
         elements.massStatusChip.textContent = `Status: ${progress.status}`;
         elements.massFoundChip.textContent = `${progress.totalFound || 0} found`;
-        elements.massEmailsChip.textContent = `${progress.successCount || 0} scraped`;
+        elements.massEmailsChip.textContent = `${progress.emailCount || 0} emails`;
 
         // Update progress section
         const total = progress.totalFound || 0;
@@ -3000,6 +3070,7 @@
           fetchMassExtractHistory();
           fetchMassExtractResults(jobId);
           fetchMassExtractAnalytics(jobId);
+          if (progress.status==='COMPLETED' && progress.totalFound) await saveMassHistory(progress);
         }
 
       } catch (error) {
@@ -3058,7 +3129,9 @@
 
     async function rerunMassExtract(jobId) {
       try {
-        await fetch(`${JAVA_BACKEND_ORIGIN}/api/mass-extract/${jobId}/rerun`, { method: 'POST' });
+        const response = await fetch(`${JAVA_BACKEND_ORIGIN}/api/mass-extract/${jobId}/rerun`, { method: 'POST' });
+        if (!response.ok) throw Error();
+        rememberMass(await response.json());
         showToast('Job rerun started.');
         state.massExtract.activeJobId = jobId;
         elements.massProgressPlaceholder.style.display = 'none';
@@ -3151,7 +3224,7 @@
 
         elements.massStatusChip.textContent = `Status: ${job.status}`;
         elements.massFoundChip.textContent = `${total} found`;
-        elements.massEmailsChip.textContent = `${job.successCount || 0} scraped`;
+        elements.massEmailsChip.textContent = `${job.emailCount || 0} emails`;
 
         if (job.status === 'RUNNING' || job.status === 'PENDING' || job.status === 'PAUSED') {
           startMassExtractPolling(jobId);
@@ -3224,7 +3297,7 @@
 
       elements.massResultsBody.innerHTML = results.map(r => {
         const rating = r.rating ? `${r.rating} ★` : '--';
-        const reviews = r.reviewsCount || 0;
+        const reviews = r.reviewsCount ?? '—';
         const phone = r.phone || r.secondaryPhone || '--';
         const email = r.email ? `<a href="mailto:${escapeHtml(r.email)}" style="color:var(--accent); font-weight:700;">${escapeHtml(r.email)}</a>` : '--';
         const website = r.websiteUrl ? `<a href="${escapeHtml(r.websiteUrl)}" target="_blank" style="text-decoration:underline; color:var(--muted);">${escapeHtml(r.websiteUrl.replace(/^https?:\/\/(www\.)?/, ''))}</a>` : '--';
@@ -3243,7 +3316,7 @@
           <tr>
             <td><strong>${escapeHtml(r.name)}</strong></td>
             <td><span class="chip">${escapeHtml(r.category || 'Local Business')}</span></td>
-            <td><span class="pill good" style="font-weight:700;">${rating}</span></td>
+            <td><span class="pill good" title="${escapeHtml(r.ratingSource || '')}" style="font-weight:700;">${rating}</span></td>
             <td>${reviews}</td>
             <td>${escapeHtml(phone)}</td>
             <td>${email}</td>
@@ -3473,6 +3546,15 @@
       elements.resumeMassExtractBtn.addEventListener('click', resumeMassExtract);
       elements.stopMassExtractBtn.addEventListener('click', stopMassExtract);
 
+      document.getElementById('saveMassHistory').onclick=async()=>{
+        const id=state.massExtract.activeJobId;
+        if(!id) return showToast('Load or run a job first.');
+        try {
+          const job=await (await fetch(JAVA_BACKEND_ORIGIN+'/api/mass-extract/'+id+'/progress')).json();
+          if(job.status!=='COMPLETED'||!job.totalFound) return showToast('No completed results to save.');
+          await saveMassHistory(job);
+        } catch {showToast('Could not load this job.');}
+      };
       elements.massExportExcel.addEventListener('click', () => downloadMassExport('excel'));
       elements.massExportCsv.addEventListener('click', () => downloadMassExport('csv'));
       elements.massExportJson.addEventListener('click', () => downloadMassExport('json'));
@@ -3568,6 +3650,7 @@
       state.db = await openDb();
       await Promise.all([loadSummary(), loadHealth()]);
       await loadHistory();
+      resumeMassSave();
       fetchMassExtractHistory();
       const defaultUrl = normalizeUrl(elements.urlInput.value.split(/\n/)[0]);
       elements.previewUrl.textContent = defaultUrl || 'Paste a URL to begin';
