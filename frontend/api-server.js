@@ -1336,102 +1336,91 @@ const massExtractJobs = new Map(); // In-memory job storage
 let jobIdCounter = 1;
 
 // ── Geocode a location name to lat/lng ──
-async function geocodeLocation(locationName) {
-  // Try Google Geocoding first if key is available
-  if (GOOGLE_MAPS_API_KEY) {
-    try {
-      const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(locationName)}&key=${GOOGLE_MAPS_API_KEY}`;
-      const { data } = await axios.get(url, { timeout: 10000 });
-      if (data.status === 'OK' && data.results?.length) {
-        const loc = data.results[0].geometry.location;
-        return { lat: loc.lat, lng: loc.lng };
-      }
-    } catch (e) { console.error('Google geocode failed, falling back to Nominatim:', e.message); }
-  }
-  // Fallback: OpenStreetMap Nominatim
-  const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(locationName)}&format=json&limit=1`;
-  const { data } = await axios.get(url, { timeout: 10000, headers: { 'User-Agent': 'LeadHarvest/1.0' } });
-  if (data?.length) {
-    return { lat: parseFloat(data[0].lat), lng: parseFloat(data[0].lon) };
-  }
-  throw new Error(`Could not geocode location: ${locationName}`);
+const cityCache = new Map();
+const osmHeaders = { 'User-Agent': 'LeadHarvest/1.1 (+https://lead-harvest.onrender.com)' };
+let nextGeocode = 0;
+function lookupError(stage, err) {
+  const reason = err.response?.status || err.code || err.errors?.[0]?.code || 'invalid response';
+  console.warn('[Mass Extract]', stage, reason);
+  const error = new Error(stage + ' failed (' + reason + '). Please retry shortly.');
+  error.publicMessage = error.message;
+  return error;
 }
 
-// ── Google Places API: Text Search (New API) ──
-async function searchGooglePlaces(query, location, radiusKm, maxResults) {
-  const results = [];
-  const { lat, lng } = await geocodeLocation(location);
-  const radiusMeters = radiusKm * 1000;
-
-  // Use Places API (Nearby Search or Text Search)
-  let nextPageToken = null;
-  let fetched = 0;
-
-  while (fetched < maxResults) {
-    let url;
-    if (nextPageToken) {
-      url = `https://maps.googleapis.com/maps/api/place/textsearch/json?pagetoken=${nextPageToken}&key=${GOOGLE_MAPS_API_KEY}`;
-      await new Promise(r => setTimeout(r, 2000)); // Google requires 2s delay for pagetoken
-    } else {
-      url = `https://maps.googleapis.com/maps/api/place/textsearch/json?query=${encodeURIComponent(query + ' in ' + location)}&location=${lat},${lng}&radius=${radiusMeters}&key=${GOOGLE_MAPS_API_KEY}`;
-    }
-
-    const { data } = await axios.get(url, { timeout: 15000 });
-    if (data.status !== 'OK' && data.status !== 'ZERO_RESULTS') {
-      console.error('Google Places API error:', data.status, data.error_message);
-      break;
-    }
-
-    for (const place of (data.results || [])) {
-      if (fetched >= maxResults) break;
-      // Get detailed info for each place
-      let details = {};
-      try {
-        const detailUrl = `https://maps.googleapis.com/maps/api/place/details/json?place_id=${place.place_id}&fields=name,formatted_address,formatted_phone_number,international_phone_number,website,url,rating,user_ratings_total,opening_hours,business_status,types,photos&key=${GOOGLE_MAPS_API_KEY}`;
-        const detailResp = await axios.get(detailUrl, { timeout: 10000 });
-        details = detailResp.data?.result || {};
-      } catch (e) { /* use basic data */ }
-
-      results.push({
-        placeId: place.place_id,
-        name: details.name || place.name,
-        category: query,
-        subcategory: (place.types || []).join(', '),
-        description: null,
-        rating: details.rating || place.rating || null,
-        reviewsCount: details.user_ratings_total || place.user_ratings_total || 0,
-        phone: details.international_phone_number || details.formatted_phone_number || null,
-        secondaryPhone: null,
-        email: null,
-        websiteUrl: details.website || null,
-        address: details.formatted_address || place.formatted_address || null,
-        city: location,
-        state: null,
-        country: null,
-        postalCode: null,
-        latitude: place.geometry?.location?.lat || lat,
-        longitude: place.geometry?.location?.lng || lng,
-        mapsUrl: details.url || `https://www.google.com/maps/place/?q=place_id:${place.place_id}`,
-        priceLevel: place.price_level != null ? ['Free', 'Inexpensive', 'Moderate', 'Expensive', 'Very Expensive'][place.price_level] : null,
-        businessStatus: (details.business_status || place.business_status || 'OPERATIONAL').replace(/_/g, ' '),
-        openingHours: details.opening_hours?.weekday_text?.join(' | ') || null,
-        openNow: details.opening_hours?.open_now ?? null,
-        permanentlyClosed: (place.business_status === 'CLOSED_PERMANENTLY'),
-        logoUrl: null,
-        photos: (details.photos || place.photos || []).slice(0, 3).map(p =>
-          `https://maps.googleapis.com/maps/api/place/photo?maxwidth=400&photo_reference=${p.photo_reference}&key=${GOOGLE_MAPS_API_KEY}`
-        ),
-        socialLinks: [],
-        scrapedEmails: [],
-        scrapedPhones: [],
-      });
-      fetched++;
-    }
-
-    nextPageToken = data.next_page_token;
-    if (!nextPageToken) break;
+async function geocodeLocation(locationName) {
+  const key = locationName.trim().toLowerCase();
+  const cached = cityCache.get(key);
+  if (cached && cached.expires > Date.now()) return cached.point;
+  const params = { q: locationName, limit: 1 };
+  const options = { timeout: 8500, family: 4, headers: osmHeaders };
+  let point;
+  try {
+    const wait = Math.max(0, nextGeocode - Date.now());
+    nextGeocode = Date.now() + wait + 1100;
+    if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+    const { data } = await axios.get('https://nominatim.openstreetmap.org/search',
+      { ...options, params: { ...params, format: 'jsonv2' } });
+    if (!data?.[0]?.lat) throw new Error();
+    point = { lat: Number(data[0].lat), lng: Number(data[0].lon) };
+  } catch (err) {
+    lookupError('Nominatim', err);
+    try {
+      const { data } = await axios.get('https://photon.komoot.io/api/', { ...options, params });
+      const [lng, lat] = data.features?.[0]?.geometry?.coordinates || [];
+      point = { lat, lng };
+    } catch (fallback) { throw lookupError('City lookup', fallback); }
   }
+  if (!Number.isFinite(point.lat) || !Number.isFinite(point.lng)) {
+    const err = new Error();
+    err.publicMessage = 'City not found. Add the state and country and try again.';
+    throw err;
+  }
+  if (cityCache.size >= 300) cityCache.delete(cityCache.keys().next().value);
+  cityCache.set(key, { point, expires: Date.now() + 86400000 });
+  return point;
+}
 
+// Text Search (New) supplies ratings without exposing the API key in photo URLs.
+async function searchGooglePlaces(query, location, radiusKm, maxResults, minRating) {
+  const { lat, lng } = await geocodeLocation(location);
+  const results = [];
+  const seen = new Set();
+  const fields = 'nextPageToken,places.id,places.displayName,places.location,places.formattedAddress,places.rating,places.userRatingCount,places.websiteUri,places.internationalPhoneNumber,places.googleMapsUri,places.businessStatus,places.types,places.regularOpeningHours,places.priceLevel';
+  const body = {
+    textQuery: query + ' in ' + location,
+    pageSize: Math.min(20, maxResults),
+    locationBias: { circle: { center: { latitude: lat, longitude: lng }, radius: radiusKm * 1000 } }
+  };
+  if (minRating) body.minRating = minRating;
+  for (let page = 0; page < 3; page++) {
+    let data;
+    try {
+      ({ data } = await axios.post('https://places.googleapis.com/v1/places:searchText', body, {
+        timeout: 15000, family: 4, maxRedirects: 0,
+        headers: { 'X-Goog-Api-Key': GOOGLE_MAPS_API_KEY, 'X-Goog-FieldMask': fields }
+      }));
+    } catch (error) { throw lookupError('Google Places', error); }
+    for (const p of data.places || []) {
+      if (!p.location || !p.displayName?.text || seen.has(p.id)) continue;
+      const { latitude, longitude } = p.location;
+      const rad = Math.PI / 180;
+      const a = Math.sin((latitude-lat)*rad/2)**2 + Math.cos(lat*rad)*Math.cos(latitude*rad)*Math.sin((longitude-lng)*rad/2)**2;
+      if (12742 * Math.asin(Math.sqrt(a)) > radiusKm || (p.rating || 0) < minRating) continue;
+      seen.add(p.id);
+      results.push({
+        placeId: p.id, name: p.displayName.text, category: query, subcategory: p.types?.join(', '),
+        rating: p.rating ?? null, reviewsCount: p.userRatingCount || 0, phone: p.internationalPhoneNumber || null,
+        websiteUrl: p.websiteUri || null, address: p.formattedAddress, city: location, latitude, longitude,
+        mapsUrl: p.googleMapsUri, businessStatus: p.businessStatus, priceLevel: p.priceLevel,
+        openingHours: p.regularOpeningHours?.weekdayDescriptions?.join(' | '), openNow: p.regularOpeningHours?.openNow,
+        permanentlyClosed: p.businessStatus === 'CLOSED_PERMANENTLY',
+        email: null, photos: [], socialLinks: [], scrapedEmails: [], scrapedPhones: []
+      });
+      if (results.length >= maxResults) return results;
+    }
+    if (!data.nextPageToken) break;
+    body.pageToken = data.nextPageToken;
+  }
   return results;
 }
 
@@ -1470,24 +1459,27 @@ async function searchOverpassPlaces(query, location, radiusKm, maxResults) {
     insurance: 'office=insurance', travel: 'office=travel_agent',
   };
 
-  const queryLower = query.toLowerCase().trim();
-  const osmTag = tagMap[queryLower] || `amenity=${queryLower}`;
+  const queryLower = query.toLowerCase().trim().replace(/é/g, 'e').replace(/^cafes$/, 'cafe');
+  const osmTag = Object.hasOwn(tagMap, queryLower) ? tagMap[queryLower] : 'amenity=' + queryLower;
   const [tagKey, tagValue] = osmTag.split('=');
 
-  const overpassQuery = `
-    [out:json][timeout:30];
-    (
-      node["${tagKey}"="${tagValue}"](around:${radiusMeters},${lat},${lng});
-      way["${tagKey}"="${tagValue}"](around:${radiusMeters},${lat},${lng});
-    );
-    out center body ${maxResults};
-  `;
-
-  const { data } = await axios.post(
-    'https://overpass-api.de/api/interpreter',
-    `data=${encodeURIComponent(overpassQuery)}`,
-    { timeout: 30000, headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'LeadHarvest/1.0' } }
-  );
+  const overpassQuery = `[out:json][timeout:20];
+    nwr["${tagKey}"=${JSON.stringify(tagValue)}]["name"](around:${radiusMeters},${lat},${lng});
+    out body center ${maxResults};`;
+  let data;
+  for (const host of ['overpass-api.de', 'overpass.private.coffee']) {
+    try {
+      const response = await axios.post('https://' + host + '/api/interpreter',
+        new URLSearchParams({ data: overpassQuery }).toString(),
+        { family: 4, timeout: 24500, headers: { ...osmHeaders, 'Content-Type': 'application/x-www-form-urlencoded' } });
+      if (!Array.isArray(response.data?.elements) || response.data.remark) throw new Error();
+      data = response.data;
+      break;
+    } catch (error) {
+      const failure = lookupError('Business lookup on ' + host, error);
+      if (host === 'overpass.private.coffee') throw failure;
+    }
+  }
 
   for (const el of (data.elements || [])) {
     const tags = el.tags || {};
@@ -1537,6 +1529,8 @@ async function runMassExtractJob(jobId) {
   const job = massExtractJobs.get(jobId);
   if (!job) return;
 
+  job.errorMessage = null;
+  job.notice = null;
   job.status = 'RUNNING';
   job.updatedAt = new Date().toISOString();
 
@@ -1544,20 +1538,25 @@ async function runMassExtractJob(jobId) {
     let results;
     const useGoogle = GOOGLE_MAPS_API_KEY && GOOGLE_MAPS_API_KEY !== 'mock';
 
+    job.dataSource = useGoogle ? 'Google Places' : 'OpenStreetMap';
     if (useGoogle) {
-      console.log(`[Mass Extract Job ${jobId}] Using Google Places API`);
-      results = await searchGooglePlaces(job.query, job.location, job.radiusKm, job.maxResults);
-    } else {
-      console.log(`[Mass Extract Job ${jobId}] Using OpenStreetMap Overpass API (no Google key)`);
+      try {
+        results = await searchGooglePlaces(job.query, job.location, job.radiusKm, job.maxResults, job.minRating);
+      } catch (err) {
+        job.dataSource = 'OpenStreetMap';
+        job.notice = 'Google Places unavailable. Check Places API (New), key restrictions and quota. ';
+      }
+    }
+    if (!results) {
       results = await searchOverpassPlaces(job.query, job.location, job.radiusKm, job.maxResults);
+      if (job.minRating > 0) {
+        job.unratedCount = results.length;
+        job.notice = (job.notice || '') + 'OpenStreetMap found ' + results.length +
+          ' businesses without star ratings. No ratings can be verified. Use Google Places for rated results.';
+        results = [];
+      }
     }
-    // Apply minRating post-filter if specified
-    if (job.minRating > 0) {
-      const beforeCount = results.length;
-      results = results.filter(r => r.rating && r.rating >= job.minRating);
-      console.log(`[Mass Extract Job ${jobId}] Rating filter (>=${job.minRating}★): ${beforeCount} → ${results.length} results`);
-    }
-
+    if (job.status === 'STOPPED') return;
     // Assign IDs and jobId to results
     results.forEach((r, i) => { r.id = i + 1; r.jobId = jobId; });
 
@@ -1571,10 +1570,10 @@ async function runMassExtractJob(jobId) {
     job.etaSeconds = 0;
     job.updatedAt = new Date().toISOString();
 
-    console.log(`[Mass Extract Job ${jobId}] Completed! Found ${results.length} businesses using ${useGoogle ? 'Google Places' : 'OpenStreetMap'}`);
+    console.log(`[Mass Extract Job ${jobId}] Completed! Found ${results.length} businesses using ${job.dataSource}`);
   } catch (error) {
     job.status = 'FAILED';
-    job.errorMessage = error.message;
+    job.errorMessage = error.publicMessage || 'Business search failed. Please retry or add the state and country.';
     job.updatedAt = new Date().toISOString();
     console.error(`[Mass Extract Job ${jobId}] Failed:`, error.message);
   }
@@ -1595,6 +1594,11 @@ app.post('/api/mass-extract', (req, res) => {
     return res.status(400).json({ error: 'query and location are required' });
   }
 
+  if (typeof query !== 'string' || typeof location !== 'string' || !query.trim() || !location.trim() ||
+      query.length > 120 || location.length > 180 || !Number.isInteger(+maxResults) || !(+maxResults >= 1 && +maxResults <= 200) ||
+      !(+radiusKm > 0 && +radiusKm <= 50) || !(+minRating >= 0 && +minRating <= 5)) {
+    return res.status(400).json({error: 'Check the city, category, radius, lead count and rating.'});
+  }
   const jobId = jobIdCounter++;
   const job = {
     id: jobId,
@@ -1700,7 +1704,7 @@ app.get('/api/mass-extract/:id/analytics', (req, res) => {
     withEmail,
     withPhone,
     withWebsite,
-    dataSource: GOOGLE_MAPS_API_KEY ? 'Google Places API' : 'OpenStreetMap',
+    dataSource: job.dataSource,
   });
 });
 
