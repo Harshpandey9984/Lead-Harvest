@@ -1150,6 +1150,13 @@
               </div>
             </div>
             <textarea id="urlInput" class="textarea-input" placeholder="Paste one or more clinic, practice, or business URLs here"></textarea>
+            <details style="margin:12px 0">
+              <summary style="cursor:pointer"><strong>Gemini web research</strong></summary>
+              <p class="collapse-note">Enter one website above. Only its domain goes to Gemini for Google Search. Usage may incur charges.</p>
+              <input id="researchCode" class="textarea-input" style="min-height:0;height:44px" type="password" autocomplete="off" placeholder="Research access code (not your API key)" aria-label="Research access code">
+              <button type="button" class="btn" id="researchLead" style="margin-top:10px">Research with sources</button>
+              <div id="researchFacts" aria-live="polite" style="overflow-wrap:anywhere;line-height:1.6"></div>
+            </details>
             <div class="file-row">
               <div class="upload-card" style="flex: 1 1 260px;">
                 <strong>Import list</strong>
@@ -3560,5 +3567,6 @@
 
     bootstrap();
   </script>
+  <script src="/research.js"></script>
 </body>
 </html>
