@@ -1289,6 +1289,7 @@ async function buildExcelWorkbook(rows) {
 
 app.use(cors());
 app.use(express.json({ limit: '1mb' }));
+require('./research')(app, axios);
 
 app.get('/lh-api/status', (req, res) => {
   res.json({
